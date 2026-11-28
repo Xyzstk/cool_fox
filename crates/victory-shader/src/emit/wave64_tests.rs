@@ -1203,7 +1203,33 @@ fn independent_wave_loops_translate_and_validate() {
 #[ignore = "requires a D3D12 device that executes Wave32"]
 fn independent_wave_loops_preserve_first_active_lane_on_gpu() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let host = Host::new(false).expect("Wave32 GPU");
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D12::*, Dxgi::*};
+    let mut hosts = Vec::new();
+    // SAFETY: read adapter capabilities and create devices; submissions below
+    // use the same checked Dispatch helper as the other GPU tests.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).expect("DXGI factory");
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+            let desc = adapter.GetDesc1().expect("adapter description");
+            if desc.Flags & 2 != 0 { continue; }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() { continue; }
+            let device = device.expect("created device");
+            let mut lanes = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut lanes).cast(),
+                size_of_val(&lanes) as u32).expect("wave capabilities");
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+            if device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(),
+                size_of_val(&sm) as u32).is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0
+                || !lanes.WaveOps.as_bool() || lanes.WaveLaneCountMin > 32 || lanes.WaveLaneCountMax < 32 {
+                continue;
+            }
+            hosts.push((desc.VendorId, Host { device }));
+        }
+    }
+    assert!(!hosts.is_empty(), "a hardware Wave32 GPU is required");
+    for (vendor, host) in hosts {
     let mut comparisons = 0;
     for threads in [128, 256] {
         let shader = emit_independently_looping_waves(threads);
@@ -1231,7 +1257,8 @@ fn independent_wave_loops_preserve_first_active_lane_on_gpu() {
             }
         }
     }
-    eprintln!("{comparisons} independent-wave lane comparisons passed");
+    eprintln!("vendor {vendor:#x}: {comparisons} independent-wave lane comparisons passed");
+    }
 }
 
 #[test]
