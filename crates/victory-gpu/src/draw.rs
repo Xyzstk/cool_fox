@@ -3258,11 +3258,13 @@ impl State {
     /// list; these say which memory it would have read and written (the
     /// ray-tracing structure builder passes its buffers this way).
     #[cfg(feature = "diagnostics")]
-    fn list_dropped_roots(&self, groups: [u32; 3]) {
+    fn list_dropped_roots(&self, groups: Option<[u32; 3]>) {
         crate::capture::op(0, || {
             use std::fmt::Write;
-            let [x, y, z] = groups;
-            let mut text = format!("  its roots ({x}x{y}x{z}):");
+            let mut text = match groups {
+                Some([x, y, z]) => format!("  its roots ({x}x{y}x{z}):"),
+                None => "  its roots (indirect):".to_owned(),
+            };
             for (slot, root) in self.compute.iter().enumerate() {
                 match root {
                     Root::None => {}
@@ -3316,7 +3318,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
-                self.list_dropped_roots([x, y, z]);
+                self.list_dropped_roots(Some([x, y, z]));
             }
             return;
         }
@@ -3329,7 +3331,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+                self.list_dropped_roots(Some([x, y, z]));
             }
             return;
         };
@@ -3352,7 +3354,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
-            self.list_dropped_roots([x, y, z]);
+            self.list_dropped_roots(Some([x, y, z]));
         }
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
@@ -4536,8 +4538,16 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            format!(
+                "REQUEST INDIRECT kind {kind} stride {stride} max {max} at {arguments:#x} count {count:?} {}",
+                crate::pipeline::diagnostic_shaders(self.pipeline as This)
+            )
+        });
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            self.list_dropped_roots(None);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
@@ -4553,7 +4563,10 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            {
+                crate::pipeline::note_drop(self.pipeline as This);
+                self.list_dropped_roots(None);
+            }
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

@@ -583,6 +583,16 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// Shader identities without requesting translation or a host pipeline.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn diagnostic_shaders(this: This) -> String {
+    if this.is_null() {
+        "[no pipeline]".to_owned()
+    } else {
+        format!("{:?}", pipeline(this).shaders)
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -593,7 +603,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| make::missing(&p.host).map(|why| format!("{}: {why}", make::hashes(&p.host))))
     };
     if let Some(why) = why {
         note_why(why);
