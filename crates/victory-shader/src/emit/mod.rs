@@ -863,7 +863,7 @@ fn widen(
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        crate::native::StageIo::Cs(cs) if (33..=64).contains(&cs.threads.iter().product::<u32>()) => {}
         // One program only: two console waves, and a meet per wave instead of a group barrier.
         crate::native::StageIo::Cs(cs)
             if lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}

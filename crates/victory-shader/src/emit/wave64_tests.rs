@@ -198,6 +198,56 @@ fn partial_host_waves_cover_every_thread_once() {
     }
 }
 
+/// The first active console lane may live only in the partial upper host
+/// wave. Widening its EXEC branch must still let both halves rendezvous,
+/// while inactive lanes retain their store guards.
+#[test]
+#[ignore = "requires a hardware GPU with 32-lane waves"]
+fn partial_console_wave_widens_first_lane_reads_exactly() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("hardware GPU required");
+    let c = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    for threads in [33, 48, 64] {
+        let n = native_of(&[
+            0xD765_0002, 0x0001_00C1, // v_mbcnt_lo v2, -1, 0
+            0xD766_0002, 0x0002_04C1, // v_mbcnt_hi v2, -1, v2
+            0x7E00_0302, // v_mov_b32 v0, v2: the console wave's lane
+            0x7D82_0000, // v_cmp_lt_u32 vcc, s0, v0: lanes above the cutoff
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0006, // s_cbranch_execz to the restore
+            0x7E0E_0500, // v_readfirstlane_b32 s7, v0
+            0x7E04_0207, // v_mov_b32 v2, s7
+            0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000, 0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ], true, threads);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("IR");
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_cmp_lt_u32"));
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let result = super::widen(&c, &n, &p, false, false);
+        lower::TEST_HOST_WAVE.set(was);
+        let (mut shader, wave) = result.expect("one console wave can widen");
+        assert_eq!(wave, Some(32));
+        assert!(shader.root_uavs.is_empty(), "group barriers need no rendezvous UAV");
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+            .expect("DXIL validator").validate(&mut shader.dxil).expect("valid DXIL");
+        let (root, pso) = host.compute_pipeline(&shader).expect("32-lane pipeline");
+        for cutoff in [0, 15, 31, threads - 2, threads - 1] {
+            let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+            ud[0] = cutoff;
+            let out = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(threads)], samplers: &[], groups: [1, 1, 1],
+            }).expect("dispatch");
+            for (thread, &value) in out[0].iter().enumerate() {
+                let expected = if thread as u32 > cutoff { cutoff + 2 } else { 0 };
+                assert_eq!(value, expected, "{threads} threads, cutoff {cutoff}, thread {thread}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     // thread t holds the 16-bit float with bits 0x3C00 + 37 t (1.0 and up, with odd
