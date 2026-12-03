@@ -56,6 +56,27 @@ fn reachable_without(program: &Program, start: usize, target: usize, excluded: u
     false
 }
 
+fn operand_requirements(inst: &Inst, operand: &Operand) -> Option<Vec<Value>> {
+    let reg = match operand {
+        Operand::Scalar {
+            code: code @ 0..=101,
+            dwords: 1,
+        } => Reg::S(*code),
+        Operand::Scalar {
+            code: 106,
+            dwords: 2,
+        } => {
+            let lo = inst.read(Reg::S(106))?;
+            let hi = inst.read(Reg::S(107))?;
+            return Some(vec![lo, hi]);
+        }
+        Operand::Vector { reg, dwords: 1 } => Reg::V(*reg),
+        Operand::Const(_) | Operand::Literal(_) => return Some(Vec::new()),
+        _ => return None,
+    };
+    inst.read(reg).map(|value| vec![value])
+}
+
 pub(super) fn barriers(parts: &Parts<'_>) -> GroupProof {
     let mut inputs: HashSet<Value> = parts
         .res
@@ -83,6 +104,22 @@ fn prove(
         return GroupProof::default();
     };
     let order = crate::ir::reverse_postorder(&program.blocks);
+    let group_fences: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|&block| {
+            program.blocks[block]
+                .insts
+                .iter()
+                .any(|inst| inst.name() == "s_barrier")
+                && regions.iter().all(|(_, region)| !region[block])
+        })
+        .collect();
+    let fenced = |block: usize| {
+        group_fences
+            .iter()
+            .any(|&barrier| barrier != block && !reachable_without(program, 0, block, barrier))
+    };
     let mut rank = vec![usize::MAX; program.blocks.len()];
     for (index, &block) in order.iter().enumerate() {
         rank[block] = index;
@@ -93,21 +130,22 @@ fn prove(
         let LaneExit::Jump(header) = structured.exits[latch] else {
             unreachable!()
         };
-        let [decision] = program.blocks[latch].preds[..] else {
-            return GroupProof::default();
-        };
+        if program.blocks[latch].preds.len() != 1 {
+            continue;
+        }
+        let decision = program.blocks[latch].preds[0];
         let LaneExit::Branch {
             taken, not_taken, ..
         } = structured.exits[decision]
         else {
-            return GroupProof::default();
+            continue;
         };
         let exit = if taken == latch {
             not_taken
         } else if not_taken == latch {
             taken
         } else {
-            return GroupProof::default();
+            continue;
         };
         if rank[decision] < rank[header]
             || rank[latch] <= rank[decision]
@@ -122,11 +160,12 @@ fn prove(
             || reachable_without(program, exit, header, usize::MAX)
             || proof.exits.insert(decision, (latch, header)).is_some()
         {
-            return GroupProof::default();
+            continue;
         }
         proof.latches.insert(latch);
     }
     let mut rules = Vec::new();
+    let mut vector_rules = Vec::new();
     let mut joins = Vec::new();
     for &block in &order {
         let code = &program.blocks[block];
@@ -141,7 +180,7 @@ fn prove(
                 && fixed_cbv((block, index));
             let arithmetic = matches!(&inst.fields, Fields::Sop { src, .. } if src.iter().all(|operand| matches!(operand,
                 Operand::Scalar { code: 0..=101, dwords: 1 } | Operand::Literal(_) | Operand::Const(128..=208 | 240..=248))))
-                && matches!(
+                && (matches!(
                     inst.name(),
                     "s_mov_b32"
                         | "s_ff1_i32_b32"
@@ -150,10 +189,49 @@ fn prove(
                         | "s_and_b32"
                         | "s_or_b32"
                         | "s_xor_b32"
-                        | "s_cmp_eq_u32"
-                        | "s_cmp_lg_u32"
-                );
+                        | "s_lshl_b32"
+                        | "s_lshr_b32"
+                        | "s_ashr_i32"
+                        | "s_mul_i32"
+                        | "s_addk_i32"
+                        | "s_subb_u32"
+                ) || inst.name().starts_with("s_cmp_"));
             if !fixed && !arithmetic {
+                let requirements = match &inst.fields {
+                    Fields::Valu(valu) if inst.name() == "v_readfirstlane_b32" => valu
+                        .src
+                        .first()
+                        .and_then(|operand| operand_requirements(inst, operand)),
+                    Fields::Ds {
+                        addr: Some(addr), ..
+                    } if inst.name().starts_with("ds_read") && fenced(block) => {
+                        operand_requirements(inst, addr)
+                    }
+                    Fields::Valu(valu)
+                        if !matches!(
+                            inst.name(),
+                            "v_mbcnt_hi_u32_b32"
+                                | "v_mbcnt_lo_u32_b32"
+                                | "v_readlane_b32"
+                                | "v_readfirstlane_b32"
+                        ) =>
+                    {
+                        valu.src
+                            .iter()
+                            .map(|operand| operand_requirements(inst, operand))
+                            .collect::<Option<Vec<_>>>()
+                            .map(|requirements| requirements.into_iter().flatten().collect())
+                    }
+                    _ => None,
+                };
+                if let Some(requirements) = requirements {
+                    for &(reg, value) in &inst.writes {
+                        if matches!(reg, Reg::S(0..=107) | Reg::V(_)) {
+                            uniform.insert(value);
+                            vector_rules.push((block, value, requirements.clone()));
+                        }
+                    }
+                }
                 continue;
             }
             for &(reg, value) in &inst.writes {
@@ -177,18 +255,30 @@ fn prove(
         let LaneExit::Branch { when, .. } = structured.exits[branch] else {
             return false;
         };
-        !structured.wide.contains(&branch)
-            && !structured.wave_scc.contains(&branch)
-            && structured
-                .bools
-                .support(when)
-                .iter()
-                .all(|atom| matches!(atom, Atom::Uniform(value) if values.contains(value)))
+        structured.bools.support(when).iter().all(|atom| {
+            matches!(
+                atom,
+                Atom::Uniform(value) | Atom::Lane(value) | Atom::Phi(value)
+                    if values.contains(value)
+            )
+        })
+    };
+    let block_uniform = |block: usize, values: &HashSet<Value>| {
+        regions
+            .iter()
+            .all(|(branch, region)| !region[block] || invariant(*branch, values))
     };
     loop {
         let before = uniform.len();
         for &(result, operands) in &rules {
             if operands.iter().any(|(_, value)| !uniform.contains(value)) {
+                uniform.remove(&result);
+            }
+        }
+        for &(block, result, ref operands) in &vector_rules {
+            if !block_uniform(block, &uniform)
+                || operands.iter().any(|value| !uniform.contains(value))
+            {
                 uniform.remove(&result);
             }
         }
