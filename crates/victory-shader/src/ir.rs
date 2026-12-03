@@ -868,6 +868,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
         let mut stack = vec![first];
+        let mut crosses_back_edge = false;
+        let mut crosses_group_barrier = false;
         while let Some(x) = stack.pop() {
             if x == target || inside[x] {
                 continue;
@@ -876,10 +878,19 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 return None; // a loop back to the branch
             }
             inside[x] = true;
+            crosses_group_barrier |= p.blocks[x].insts.iter().any(|inst| inst.name() == "s_barrier");
             match p.blocks[x].exit {
                 Exit::End | Exit::Indirect => return None,
-                exit => stack.extend(exit.successors()),
+                exit => {
+                    for successor in exit.successors() {
+                        crosses_back_edge |= successor != target && successor <= x;
+                        stack.push(successor);
+                    }
+                }
             }
+        }
+        if crosses_back_edge && !crosses_group_barrier {
+            return None;
         }
         // entered only through the branch
         for x in (0..n).filter(|&x| inside[x]) {
@@ -1834,6 +1845,25 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    #[test]
+    fn empty_waves_keep_the_skip_over_a_loop() {
+        let program = skip(&[0xBF80_0000, 0xBF85_FFFE], &[]);
+        assert_eq!(skips(&program), 1);
+        for deep in [false, true] {
+            assert!(without_skips(&program, deep).is_none());
+        }
+    }
+
+    #[test]
+    fn a_skip_over_a_loop_and_a_group_barrier_can_reconverge() {
+        let program = skip(&[0xBF80_0000, 0xBF85_FFFE, 0xBF8A_0000], &[]);
+        for deep in [false, true] {
+            let reconverged = without_skips(&program, deep).expect("retain group participation");
+            assert_eq!(skips(&reconverged), 0);
+            assert_eq!(reconverged.blocks.iter().flat_map(|block| &block.insts).filter(|inst| inst.name() == "s_barrier").count(), 1);
+        }
     }
 
     #[test]

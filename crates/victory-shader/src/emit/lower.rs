@@ -27,6 +27,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 
 mod minmax;
+mod group_uniform;
 
 type Why = &'static str;
 
@@ -435,6 +436,7 @@ struct Lower<'a> {
     wave_all: Vec<bool>,
     /// IR blocks every thread of the group runs ([`every_thread_blocks`]).
     group_all: Vec<bool>,
+    guest_group: group_uniform::GroupProof,
     /// The open block after the last half meet, when one split the current block.
     sync_block: usize,
     #[cfg(test)]
@@ -2032,6 +2034,13 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        let guest_group = if half_meet && p.blocks.iter().enumerate().any(|(block, code)| {
+            !group_all.get(block).copied().unwrap_or(false) && code.insts.iter().any(|inst| inst.name() == "s_barrier")
+        }) {
+            group_uniform::barriers(x)
+        } else {
+            group_uniform::GroupProof::default()
+        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2215,6 +2224,7 @@ impl<'a> Lower<'a> {
             meet_refuse: None,
             wave_all,
             group_all,
+            guest_group,
             sync_block: 0,
             #[cfg(test)]
             group_barriers: 0,
@@ -6306,11 +6316,9 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
-                if waits && self.half_meet && !self.reached_by_group() {
-                    if self.writes_uavs {
-                        self.memory_fence();
-                    }
-                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                if self.half_meet && super::group_sync() != 0
+                    && (!waits || !(self.reached_by_group() || self.guest_group.barriers.contains(&b))) {
+                    Err("guest workgroup barrier without proven group convergence")
                 } else {
                     let mode = self.s.m.i32(mode);
                     let void = self.s.t.void;
@@ -6322,8 +6330,8 @@ impl<'a> Lower<'a> {
                             self.group_barriers += 1;
                         }
                     }
+                    Ok(())
                 }
-                Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
@@ -13576,8 +13584,12 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.guest_group.latches.contains(&b) {
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13612,7 +13624,18 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                let cond = if let Some(&(latch, header)) = self.guest_group.exits.get(&b) {
+                    let counter = self.counters[&header].0;
+                    let last = self.iteration_limit() - 1;
+                    let last = self.s.m.i32(last);
+                    if taken == latch {
+                        let keep = self.s.m.cmp(self.cur, pred::IULT, counter, last);
+                        self.s.m.bin(self.cur, Bin::And, cond, keep)
+                    } else {
+                        let stop = self.s.m.cmp(self.cur, pred::IUGE, counter, last);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    }
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -13684,12 +13707,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = self.iteration_limit();
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -13699,6 +13717,15 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    fn iteration_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

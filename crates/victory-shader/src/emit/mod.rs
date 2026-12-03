@@ -922,6 +922,7 @@ fn emit_forms(
                             && cs.threads.iter().product::<u32>() % 64 == 0);
                 let pair_default = multi && pair_meetings() && !pair_skipped();
                 if wide_on || driver_loop || defrag || pair_default {
+                    let paired = defrag || ((wide_on || pair_default) && multi);
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -929,8 +930,14 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let paired = (wide_on || pair_default) && multi;
-                        let again = if defrag || paired {
+                        if paired && !std::ptr::eq(base, p) {
+                            let original_cfg = lower::with_half_meets(|| widen(c, native, p, why, driver_loop));
+                            report("paired wave-wide branches (original control flow)", &original_cfg);
+                            if done(&original_cfg) {
+                                return original_cfg.map(|(shader, _)| shader);
+                            }
+                        }
+                        let again = if paired {
                             lower::with_half_meets(|| widen(c, native, base, why, driver_loop))
                         } else {
                             widen(c, native, base, why, driver_loop)
