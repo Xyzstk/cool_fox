@@ -237,13 +237,15 @@ impl Host {
             let mut blob = None;
             let mut error = None;
             D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
+                .map_err(|cause| error.as_ref().map_or_else(|| err(cause), |details| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(details.GetBufferPointer().cast::<u8>(), details.GetBufferSize())).into_owned()
+                }))?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            self.device.CreateRootSignature(0, bytes).map_err(|error| self.explained(error))
         }
     }
 
@@ -448,6 +450,7 @@ impl Host {
             targets: Sub<D3D12_RT_FORMAT_ARRAY>,
             dsv: Sub<DXGI_FORMAT>,
             samples: Sub<DXGI_SAMPLE_DESC>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
         }
         let outputs = sig(ps, FourCC::OSG1)?;
         let mut blend = D3D12_BLEND_DESC::default();
@@ -510,6 +513,7 @@ impl Host {
                     Quality: 0,
                 },
             ),
+            topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
         };
         let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
             SizeInBytes: size_of::<Stream>(),
@@ -517,7 +521,7 @@ impl Host {
         };
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { device.CreatePipelineState(&desc) }.map_err(|error| self.explained(error))
     }
 }
 

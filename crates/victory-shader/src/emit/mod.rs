@@ -96,6 +96,8 @@ pub mod host;
 #[cfg(all(test, windows))]
 mod lds_sub_tests;
 mod lower;
+mod mesh_link;
+pub use mesh_link::link_mesh_pipeline;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -446,13 +448,17 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
         && water_tile_slots::rewrite(native)
 }
 
+pub const NATIVE_GS: &str = "native geometry stage (merged-stage inputs, LDS ring and emit/cut)";
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
+    let programs = crate::native_programs(dxil.data)?;
+    let has_geometry = programs.iter().any(|program| program.stage == HwStage::Gs);
+    let mut native = programs
         .into_iter()
         .find(|p| {
             matches!(
@@ -462,7 +468,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: if has_geometry { NATIVE_GS } else { "a container without a vertex, pixel, compute or mesh program" },
         })?;
     // The water light's tile lists on a host of 32-lane waves: a slot a lane
     // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.

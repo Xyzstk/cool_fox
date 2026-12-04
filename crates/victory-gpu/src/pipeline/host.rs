@@ -673,7 +673,17 @@ impl HostPipeline {
                 return None;
             }
         };
+        let linked = if let Some(mesh) = mesh {
+            let pixel = stages.get(1).and_then(|(shader, _)| Some((shader.container.as_slice(), &shader.translated()?.host)));
+            match victory_shader::emit::link_mesh_pipeline((&mesh.container, &mesh.translated()?.host), pixel) {
+                Ok(linked) => linked,
+                Err(error) => { tracing::warn!(%error, ?shaders, "could not shrink mesh outputs for this pixel stage"); None }
+            }
+        } else { None };
         let dxil = |i: usize| {
+            if let Some((mesh, pixel)) = &linked {
+                return if i == 0 { Some(mesh.as_slice()) } else { pixel.as_deref() };
+            }
             stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
         };
         let code = |i| {

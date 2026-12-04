@@ -69,6 +69,7 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    ms_depth_only: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -130,6 +131,7 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.ms_depth_only += other.ms_depth_only;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -141,13 +143,14 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
+type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks {
     /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
+    pair_names: Vec<String>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
 }
@@ -307,6 +310,7 @@ pub fn run(
                         };
                         let mut checks = Checks {
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
+                            pair_names: pairs.iter().flat_map(|(producer, consumer)| [producer.clone(), consumer.clone()]).collect(),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
@@ -375,11 +379,24 @@ pub fn run(
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
+        let find = |name: &str| kept.iter().find(|(label, _, _)| label.contains(name));
         for (v, p) in &pairs {
             let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
+                (Some((_, vs, producer)), Some((_, ps, consumer))) => if vs.stage == HwStage::Ms {
+                    let mut vs = vs.clone();
+                    let mut ps = ps.clone();
+                    (|| {
+                        if let Some((mesh, Some(pixel))) = emit::link_mesh_pipeline((producer, &vs), Some((consumer, &ps))).map_err(|error| error.to_string())? {
+                            vs.dxil = mesh;
+                            ps.dxil = pixel;
+                            if validate {
+                                let mut checker = Validator::load(dll.as_deref())?;
+                                checker.validate(&mut vs.dxil)?;
+                                checker.validate(&mut ps.dxil)?;
+                            }
+                        }
+                        host.mesh_pipeline(&vs, &ps)
+                    })()
                 } else {
                     host.pipeline(vs, ps)
                 }
@@ -389,6 +406,9 @@ pub fn run(
             };
             println!("pair {v} + {p}: {made}");
         }
+    }
+    if t.ms_depth_only != 0 {
+        println!("mesh links   {} over-budget standalone programs validated with no pixel consumer (not counted as standalone successes)", t.ms_depth_only);
     }
     let mut lines = t.lines;
     lines.sort();
@@ -553,7 +573,7 @@ fn translate(
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // `VICTORY_WAVE_WIDE_ONLY`: the wave-wide form for the containers it names.
-    emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
+    emit::with_shader(&hash, || translate_programs(&container, &bytes, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -566,7 +586,7 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(container: &Container, source: &[u8], programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
@@ -577,6 +597,11 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 // failure is listed after the resources' and I/O's.
                 let structured = structure::structure(&program);
                 let lanes = structured.as_ref().ok();
+                if p.stage == HwStage::Gs {
+                    if let Some(st) = lanes { tally_structured(&program, st, t); }
+                    t.fail(format!("unsupported: {}", emit::NATIVE_GS), || format!("{} {:?}", example(), p.stage));
+                    continue;
+                }
                 let res = match resource::track(&program, &p.layout, p.stage, lanes) {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
@@ -642,7 +667,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                                 );
                             }
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, source, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -711,12 +736,16 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
     if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+        let name = label();
+        if checks.pair_names.iter().any(|needle| name.contains(needle)) {
+            lock(keep).push((name, shader.clone(), source.to_vec()));
+        }
     }
     // With `--list`: a hash of the module and of what the host binds for it,
     // to show which shaders a change to the translator touches.
@@ -768,20 +797,22 @@ fn check(
             }
         }
         Err(text) => {
-            let first = text
-                .lines()
-                .find(|l| l.contains("error"))
-                .unwrap_or(text.lines().next().unwrap_or(""))
-                .to_owned();
+            let depth_link_valid = if shader.stage == HwStage::Ms
+                && let Ok(Some((mut depth, None))) = emit::link_mesh_pipeline((source, &shader), None)
+                { v.validate(&mut depth).is_ok() } else { false };
+            if depth_link_valid {
+                t.ms_depth_only += 1;
+            }
+            let reason = validation_reason(&text, depth_link_valid);
             if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
                 let n = t
                     .failed
-                    .get(&format!("validator: {first}"))
+                    .get(&reason)
                     .map_or(0, |f| f.0);
                 if n < 3 {
                     let name = format!(
                         "{dir}/{}_{n}",
-                        first
+                        reason
                             .chars()
                             .filter(char::is_ascii_alphanumeric)
                             .take(40)
@@ -791,8 +822,19 @@ fn check(
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            t.fail(format!("validator: {first}"), label);
+            t.fail(reason, label);
         }
+    }
+}
+
+fn validation_reason(text: &str, depth_link_valid: bool) -> String {
+    let mut errors = text.lines().filter(|line| line.contains("error"));
+    let first = errors.next().unwrap_or_else(|| text.lines().next().unwrap_or(""));
+    let over_budget = |line: &str| line.contains("vertex plus primitive output size is greater than 32768");
+    if depth_link_valid && over_budget(first) && errors.all(over_budget) {
+        "requires pipeline linking: standalone mesh outputs exceed 32 KiB".into()
+    } else {
+        format!("validator: {first}")
     }
 }
 
@@ -971,6 +1013,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_confirmed_mesh_budget_failure_is_reported_as_linkable() {
+        let budget = "Function: main: error: For shader 'main', vertex plus primitive output size is greater than 32768.";
+        assert_eq!(super::validation_reason(budget, true), "requires pipeline linking: standalone mesh outputs exceed 32 KiB");
+        assert_eq!(super::validation_reason(budget, false), format!("validator: {budget}"));
+        assert_eq!(super::validation_reason(&format!("{budget}\nerror: invalid signature"), true), format!("validator: {budget}"));
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

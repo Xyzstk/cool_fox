@@ -233,6 +233,25 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    pub(super) fn prune_signature(&mut self, keep: &[bool], pixel: bool) -> bool {
+        let mut count = 0;
+        let ids: Vec<_> = keep.iter().map(|&keep| keep.then(|| { let id = self.i32(count); count += 1; id })).collect();
+        let mut removed = std::collections::HashSet::new();
+        for index in 0..self.insts.len() {
+            let Op::Call(func, args) = &self.insts[index].op else { continue };
+            let name = self.funcs[*func as usize].name.as_str();
+            let relevant = if pixel { name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") || name.starts_with("dx.op.eval") } else { name.starts_with("dx.op.storeVertexOutput.") };
+            if !relevant { continue; }
+            let Some(id) = args.get(1).and_then(|&arg| self.int_value(arg)).and_then(|value| usize::try_from(value).ok()).and_then(|slot| ids.get(slot)) else { return false };
+            if let Some(new_id) = id {
+                let Op::Call(_, args) = &mut self.insts[index].op else { unreachable!() };
+                args[1] = *new_id;
+            } else if pixel { return false; } else { removed.insert(index as u32); }
+        }
+        for block in &mut self.blocks { block.body.retain(|id| !removed.contains(id)); }
+        true
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
